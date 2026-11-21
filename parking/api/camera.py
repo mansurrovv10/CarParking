@@ -1,15 +1,21 @@
 from typing import List, Optional
+import time
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from parking.database.db import get_db
 from parking.database.models import Barrier, Camera, DirectionChoices, ParkingZone
 from parking.database.schema import CameraCreate, CameraOut
+from parking.api.auth import authorize_operator_origin
+from parking.anpr.camera_manager import camera_manager
+import cv2
 
 camera_router = APIRouter(prefix="/cameras", tags=["Cameras"])
 
-@camera_router.post("/", response_model=CameraOut, status_code=status.HTTP_201_CREATED)
+@camera_router.post("/", response_model=CameraOut, status_code=status.HTTP_201_CREATED,
+                    dependencies=[Depends(authorize_operator_origin)])
 def create_camera(data: CameraCreate, db: Session = Depends(get_db)):
     if not db.get(ParkingZone, data.zone_id):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Зона не найдена")
@@ -51,3 +57,62 @@ def get_camera(camera_id: int, db: Session = Depends(get_db)):
     if not camera:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Камера не найдена")
     return camera
+
+
+@camera_router.post("/{camera_id}/start", dependencies=[Depends(authorize_operator_origin)])
+def start_camera(camera_id: int, db: Session = Depends(get_db)):
+    camera = db.get(Camera, camera_id)
+    if camera is None or not camera.is_active:
+        raise HTTPException(404, "Активная камера не найдена")
+    from parking.api.virtual_barrier import _reset_camera_votes
+    _reset_camera_votes(camera_id)
+    try:
+        source = camera_manager.configured_sources().get(str(camera_id))
+    except ValueError as error:
+        raise HTTPException(503, str(error)) from error
+    if not source:
+        raise HTTPException(503, "Для камеры нет источника в CAMERA_SOURCES_JSON")
+    camera_manager.start(camera_id, int(source) if source.isdecimal() else source)
+    return camera_manager.status(camera_id)
+
+
+@camera_router.post("/{camera_id}/stop", dependencies=[Depends(authorize_operator_origin)])
+def stop_camera(camera_id: int):
+    stopped = camera_manager.stop(camera_id)
+    return {"camera_id": camera_id, "stopped": stopped, "online": False}
+
+
+@camera_router.get("/{camera_id}/status", dependencies=[Depends(authorize_operator_origin)])
+def camera_status(camera_id: int):
+    return camera_manager.status(camera_id)
+
+
+@camera_router.get("/{camera_id}/frame", dependencies=[Depends(authorize_operator_origin)])
+def camera_frame(camera_id: int):
+    frame = camera_manager.latest(camera_id)
+    if frame is None:
+        raise HTTPException(503, "Нет свежего кадра камеры")
+    ok, encoded = cv2.imencode(".jpg", frame)
+    if not ok:
+        raise HTTPException(503, "Не удалось закодировать кадр")
+    return StreamingResponse(iter([encoded.tobytes()]), media_type="image/jpeg",
+                             headers={"Cache-Control": "no-store"})
+
+
+@camera_router.get("/{camera_id}/stream", dependencies=[Depends(authorize_operator_origin)])
+def camera_stream(camera_id: int):
+    def frames():
+        last = None
+        while True:
+            frame = camera_manager.latest(camera_id)
+            if frame is None:
+                time.sleep(0.2)
+                continue
+            ok, encoded = cv2.imencode(".jpg", frame)
+            if ok:
+                payload = encoded.tobytes()
+                if payload != last:
+                    last = payload
+                    yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + payload + b"\r\n"
+            time.sleep(0.1)
+    return StreamingResponse(frames(), media_type="multipart/x-mixed-replace; boundary=frame")

@@ -1,22 +1,20 @@
 import io
+import hashlib
 import os
-import re
 import cv2
-import secrets
 import tempfile
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from uuid import uuid4
 from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
-from fastapi.security import APIKeyHeader
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pillow_heif import register_heif_opener
 from sqlalchemy.orm import Session
 from parking.config import BASE_DIR
-from parking.anpr.pipeline import process_image
-from parking.api.vihicleEvent import recognize
+from parking.anpr.pipeline import merge_frame_results, process_image
+from parking.api.vihicleEvent import normalize_plate, recognize_server_result
+from parking.api.auth import authorize_anpr
 from parking.database.db import get_db
 from parking.database.models import Camera
 from parking.database.schema import VehicleEventCreate
@@ -25,23 +23,20 @@ from parking.database.schema import VehicleEventCreate
 register_heif_opener()
 load_dotenv(BASE_DIR / ".env")
 
-api_key_header = APIKeyHeader(name="X-ANPR-Key", auto_error=False)
-
-
-def authorize(api_key: str | None = Depends(api_key_header)):
-    expected = os.getenv("ANPR_API_KEY")
-
-    if not expected:
-        raise HTTPException(503, "ANPR API key не настроен")
-
-    if not api_key or not secrets.compare_digest(api_key, expected):
-        raise HTTPException(401, "Неверный API key")
+def recognition_event_key(camera_id: int, direction: str, plate: str, detected_at: datetime) -> str:
+    """Stable per-camera/plate/second key prevents duplicate frame inserts."""
+    identity = normalize_plate(plate) or "unknown"
+    time_bucket = int(detected_at.timestamp())
+    digest = hashlib.sha256(
+        f"{camera_id}:{direction}:{identity}:{time_bucket}".encode("utf-8")
+    ).hexdigest()[:32]
+    return f"anpr:{camera_id}:{time_bucket}:{digest}"
 
 
 anpr_router = APIRouter(
     prefix="/anpr",
     tags=["ANPR"],
-    dependencies=[Depends(authorize)]
+    dependencies=[Depends(authorize_anpr)]
 )
 
 
@@ -77,7 +72,9 @@ def save_results(
         confidence = result.get("confidence")
 
         event_data = VehicleEventCreate(
-            event_key=uuid4().hex,
+            event_key=recognition_event_key(
+                camera_id, camera.direction.value, plate or raw, now
+            ),
             camera_id=camera_id,
             plate_raw=raw[:30] or None,
             plate_number=plate,
@@ -88,7 +85,11 @@ def save_results(
             detected_at=now
         )
 
-        decision = recognize(data=event_data, db=db)
+        decision = recognize_server_result(
+            data=event_data,
+            db=db,
+            server_result=result,
+        )
         processed = True
 
         result["event_id"] = decision.event.id
@@ -179,7 +180,7 @@ def recognize_video(
         if not cap.isOpened():
             raise HTTPException(415, "Не удалось открыть видеопоток")
 
-        candidates = {}
+        frame_batches = []
         frame_index = 0
         frames_checked = 0
         frames_with_detections = 0
@@ -203,42 +204,14 @@ def recognize_video(
 
                 if detected:
                     frames_with_detections += 1
-
-                for result in detected:
-                    raw = result.get("plate_raw") or ""
-                    plate = result.get("plate_number")
-                    key = re.sub(r"[^A-Z0-9]", "", (plate or raw).upper())
-
-                    if not key:
-                        continue
-
-                    if key not in candidates:
-                        candidates[key] = {**result, "frames_seen": 1}
-                    else:
-                        current = candidates[key]
-                        current["frames_seen"] += 1
-
-                        if (result.get("confidence") or 0) > (
-                            current.get("confidence") or 0
-                        ):
-                            count = current["frames_seen"]
-                            current.update(result)
-                            current["frames_seen"] = count
+                frame_batches.append(detected)
 
             frame_index += 1
 
         if frame_index == 0:
             raise HTTPException(415, "Не удалось декодировать видео")
 
-        results = sorted(
-            candidates.values(),
-            key=lambda x: (
-                x["plate_number"] is not None,
-                x["frames_seen"],
-                x.get("confidence") or 0
-            ),
-            reverse=True
-        )
+        results = merge_frame_results(frame_batches)
 
         save_results(db, camera_id, results)
 

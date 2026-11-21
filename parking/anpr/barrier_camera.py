@@ -1,4 +1,3 @@
-
 import json
 import os
 import time
@@ -12,7 +11,7 @@ import cv2
 from dotenv import load_dotenv
 from PIL import Image
 
-from parking.anpr.pipeline import process_image
+from parking.anpr.pipeline import process_image, select_consensus
 
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
@@ -123,14 +122,28 @@ def main():
             )
 
             if not trusted:
+                diagnostics = [
+                    {
+                        "variant": item.get("variant"),
+                        "raw_text": item.get("raw_text"),
+                        "confidence": item.get("confidence"),
+                        "error_type": item.get("error_type"),
+                    }
+                    for item in result.get("ocr_candidates", [])
+                ]
+                print("OCR_REVIEW=" + json.dumps(diagnostics, ensure_ascii=False))
                 votes.clear()
                 continue
 
-            votes.append(plate)
-            print(f"PLATE={plate} | VOTES={list(votes)}")
+            votes.append(result)
+            consensus = select_consensus(list(votes), REQUIRED_VOTES)
+            vote_plates = [item.get("plate_number") for item in votes]
+            print(f"PLATE={plate} | VOTES={vote_plates}")
 
-            if len(votes) < REQUIRED_VOTES or len(set(votes)) != 1 or not armed:
+            if consensus is None or not armed:
                 continue
+
+            plate = consensus["plate_number"]
 
             if time.monotonic() - last_sent.get(plate, float("-inf")) < COOLDOWN:
                 continue
@@ -140,7 +153,7 @@ def main():
                 pending_key = uuid4().hex
 
             try:
-                response = send_event(result, pending_key)
+                response = send_event(consensus, pending_key)
                 print(f"EVENT={response.get('decision')} | PLATE={plate}")
 
                 last_sent[plate] = time.monotonic()

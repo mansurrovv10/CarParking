@@ -3,7 +3,7 @@ from decimal import Decimal
 from enum import Enum as PyEnum
 from typing import List, Optional
 from sqlalchemy import (Boolean, CheckConstraint, DateTime, Enum, ForeignKey, Index, Integer, Numeric, String,
-                        func, text,)
+                        UniqueConstraint, func, text,)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from parking.database.db import Base
 
@@ -115,7 +115,8 @@ class VehicleEvent(Base):
     image_path: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     detected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     processing_status: Mapped[VehicleEventStatusChoices] = mapped_column(
-        Enum(VehicleEventStatusChoices, name="vehicleeventstatuschoices"),
+        # Match the type name created by the historical Alembic revision.
+        Enum(VehicleEventStatusChoices, name="vehicle_event_status_choices"),
         default=VehicleEventStatusChoices.PENDING,
         nullable=False
     )
@@ -181,7 +182,8 @@ class BarrierCommand(Base):
     session_id: Mapped[Optional[int]] = mapped_column(ForeignKey("parking_session.id"), nullable=True)
     event_id: Mapped[Optional[int]] = mapped_column(ForeignKey("vehicle_event.id"), nullable=True)
     command: Mapped[BarrierCommandTypeChoices] = mapped_column(Enum(BarrierCommandTypeChoices,
-                                                                    name="barriercommandtypechoices"),
+                                                                    # Match the type name created by the historical Alembic revision.
+                                                                    name="barrier_command_type_choices"),
                                                                default=BarrierCommandTypeChoices.OPEN,
                                                                nullable=False)
     idempotency_key: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
@@ -198,3 +200,59 @@ class BarrierCommand(Base):
                                                                back_populates="barrier_commands")
     event: Mapped[Optional["VehicleEvent"]] = relationship("VehicleEvent",
                                                            back_populates="barrier_commands")
+
+
+class BarrierWorkflow(Base):
+    """Durable per-passage state; string states avoid another PostgreSQL enum."""
+
+    __tablename__ = "barrier_workflow"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    event_id: Mapped[int] = mapped_column(ForeignKey("vehicle_event.id"), unique=True, nullable=False)
+    barrier_id: Mapped[int] = mapped_column(ForeignKey("barrier.id"), nullable=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False, default="PENDING")
+    controller_state: Mapped[str] = mapped_column(String(24), nullable=False, default="OPENING")
+    passage_confirmed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    passage_source: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    zone_clear_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    zone_clear_source: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    obstacle_detected_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    recovery_reason: Mapped[Optional[str]] = mapped_column(String(250), nullable=True)
+    close_attempt: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(),
+                                                  onupdate=func.now(), nullable=False)
+
+    __table_args__ = (
+        Index("ix_barrier_workflow_state", "state"),
+        CheckConstraint("state IN ('PENDING','OPENED','PASSAGE_CONFIRMED','COMPLETED','RECOVERY_REQUIRED')",
+                        name="ck_barrier_workflow_state"),
+        CheckConstraint("controller_state IN ('UNKNOWN','OPENING','OPEN','PASSAGE_CONFIRMED','CLOSING','CLOSED','BLOCKED')",
+                        name="ck_barrier_workflow_controller_state"),
+        CheckConstraint("close_attempt >= 0", name="ck_barrier_workflow_close_attempt"),
+    )
+
+
+class BarrierSensorObservation(Base):
+    """Append-only, idempotent observations from the authenticated virtual sensor."""
+
+    __tablename__ = "barrier_sensor_observation"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    workflow_id: Mapped[int] = mapped_column(ForeignKey("barrier_workflow.id"), nullable=False)
+    event_id: Mapped[int] = mapped_column(ForeignKey("vehicle_event.id"), nullable=False)
+    barrier_id: Mapped[int] = mapped_column(ForeignKey("barrier.id"), nullable=False)
+    signal: Mapped[str] = mapped_column(String(32), nullable=False)
+    asserted: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    source: Mapped[str] = mapped_column(String(80), nullable=False)
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(120), unique=True, nullable=False)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        Index("ix_barrier_sensor_event_signal", "event_id", "signal", "observed_at"),
+        UniqueConstraint("barrier_id", "source", "sequence", name="uq_sensor_source_sequence"),
+        CheckConstraint("signal IN ('PASSAGE_COMPLETED','ZONE_CLEAR','OBSTACLE')",
+                        name="ck_barrier_sensor_signal"),
+        CheckConstraint("sequence >= 0", name="ck_barrier_sensor_sequence"),
+    )

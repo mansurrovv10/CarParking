@@ -149,6 +149,30 @@ class PassageConfirm(BaseModel):
     idempotency_key: str
     passage_source: str
     passage_confirmed_at: datetime
+    # Assertions from a separately authenticated virtual sensor. The booleans
+    # alone are never accepted as proof by the endpoint.
+    passage_completed: bool = False
+    barrier_zone_clear: bool = False
+    obstacle_detected: bool = False
+
+
+class BarrierSensorObservationIn(BaseModel):
+    event_id: int = Field(gt=0)
+    signal: Literal["PASSAGE_COMPLETED", "ZONE_CLEAR", "OBSTACLE"]
+    asserted: bool
+    source: str = Field(min_length=1, max_length=80)
+    sequence: int = Field(ge=0)
+    idempotency_key: str = Field(min_length=1, max_length=120)
+    observed_at: datetime
+
+
+class BarrierWorkflowOut(BaseModel):
+    event_id: int
+    barrier_id: int
+    state: str
+    controller_state: str
+    close_command_id: Optional[int] = None
+    recovery_reason: Optional[str] = None
 
 # 8. ОТВЕТЫ СЦЕНАРИЕВ
 class RecognizeResult(BaseModel):

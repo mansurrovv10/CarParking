@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from parking.database.db import get_db
 from parking.database.models import ParkingZone
 from parking.database.schema import ParkingZoneCreate, ParkingZoneOut, ZoneOccupancyOut
+from parking.api.auth import authorize_operator_origin
 
 zone_router = APIRouter(prefix="/zones", tags=["Parking zones"])
 
@@ -14,7 +15,8 @@ def zone_occupancy(zone: ParkingZone) -> ZoneOccupancyOut:
                             free_count=max(zone.capacity - zone.occupied_count, 0))
 
 
-@zone_router.post("/", response_model=ParkingZoneOut, status_code=status.HTTP_201_CREATED)
+@zone_router.post("/", response_model=ParkingZoneOut, status_code=status.HTTP_201_CREATED,
+                  dependencies=[Depends(authorize_operator_origin)])
 def create_zone(data: ParkingZoneCreate, db: Session = Depends(get_db)):
     zone = ParkingZone(**data.model_dump())
     db.add(zone)
