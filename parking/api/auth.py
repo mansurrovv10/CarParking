@@ -50,7 +50,8 @@ def authorize_operator_origin(request: Request) -> None:
         remote = None
     if (remote is None or not remote.is_loopback) and request.url.scheme != "https":
         raise HTTPException(status_code=403, detail="Operator access from LAN requires HTTPS")
-    expected = os.getenv("ANPR_API_KEY", "")
+    # Keep browser login credentials separate from service-to-service API keys.
+    expected = os.getenv("OPERATOR_PASSWORD") or os.getenv("ANPR_API_KEY", "")
     if not expected:
         raise HTTPException(status_code=503, detail="ANPR_API_KEY не настроен")
     scheme, _, encoded = request.headers.get("authorization", "").partition(" ")
@@ -64,7 +65,7 @@ def authorize_operator_origin(request: Request) -> None:
                             headers={"WWW-Authenticate": 'Basic realm="CarParking Operator"'})
 
     origin = request.headers.get("origin")
-    if request.method == "GET" and request.url.path == "/virtual/":
+    if request.method == "GET" and request.url.path in {"/virtual/", "/entry", "/exit", "/journal", "/database"}:
         return
     if not origin and request.method == "GET":
         referer = request.headers.get("referer")

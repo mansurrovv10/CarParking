@@ -8,10 +8,10 @@ class BarrierDriver(Protocol):
 
 
 class VirtualBarrierDriver:
-    """Explicit software simulation. It never opens a physical controller."""
+    """Explicit OPEN-only software simulation; closing belongs to controller."""
 
     def execute(self, command: str, idempotency_key: str) -> str:
-        if command not in {"OPEN", "CLOSE"} or not idempotency_key:
+        if command != "OPEN" or not idempotency_key:
             raise ValueError("invalid virtual barrier command")
         return "simulated"
 

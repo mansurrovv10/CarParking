@@ -1,6 +1,7 @@
 """Operator endpoints for the explicitly simulated barrier workflow."""
 
 import io
+import ipaddress
 import logging
 import os
 import threading
@@ -9,30 +10,28 @@ from collections import defaultdict, deque
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from PIL import Image, ImageOps, UnidentifiedImageError
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from parking.anpr.pipeline import classify_recognition, process_image, select_consensus
 from parking.anpr.camera_manager import camera_manager
 from parking.anpr.plate_parser import normalize_plate, parse_plate
-from parking.anpr.recognizer import OcrModelUnavailable
 from parking.api.auth import authorize_anpr_or_operator, authorize_operator_origin
 from parking.api.vihicleEvent import (confirm_passage, pending_entry_reservations,
                                       recognize_server_result)
-from parking.api.barrier import ack_barrier, record_sensor_observation
-from parking.api.barrierCommand import close_workflow_enabled
+from parking.api.barrier import ack_barrier
 from parking.api.barrier_driver import VirtualBarrierDriver
 from parking.database.db import get_db
 from parking.database.models import (BarrierCommand, BarrierCommandStatusChoices, Camera,
                                      DirectionChoices, ParkingSession,
                                      ParkingSessionStatusChoices, VehicleEvent,
                                      VehicleEventStatusChoices)
-from parking.database.schema import (BarrierAckRequest, BarrierSensorObservationIn,
-                                     PassageConfirm, VehicleEventCreate)
+from parking.database.schema import BarrierAckRequest, PassageConfirm, VehicleEventCreate
 
 router = APIRouter(prefix="/virtual", tags=["Virtual barrier"])
 logger = logging.getLogger(__name__)
@@ -63,6 +62,36 @@ def get_camera(db: Session, camera_id: int | None = None) -> Camera:
     if not camera.is_active:
         raise HTTPException(409, "Камера отключена")
     return camera
+
+
+def _require_local_test_photo_mode(request: Request, db: Session) -> None:
+    """Restrict single-photo admission bypass to an authenticated local test DB."""
+    if os.getenv("ANPR_TEST_PHOTO_MODE_ENABLED", "0") != "1":
+        raise HTTPException(403, "Однофотный тестовый режим отключён")
+    try:
+        remote = ipaddress.ip_address(request.client.host) if request.client else None
+    except ValueError:
+        remote = None
+    if remote is None or not remote.is_loopback:
+        raise HTTPException(403, "Тестовый режим доступен только с localhost")
+    authorize_operator_origin(request)
+
+    try:
+        bind = db.get_bind()
+        database = bind.url.database or ""
+        if bind.dialect.name == "postgresql":
+            host = bind.url.host or ""
+            try:
+                local_host = host.lower() == "localhost" or ipaddress.ip_address(host).is_loopback
+            except ValueError:
+                local_host = False
+            is_test_database = local_host and "test" in database.lower()
+        else:
+            is_test_database = False
+    except Exception:
+        is_test_database = False
+    if not is_test_database:
+        raise HTTPException(403, "Тестовый режим требует локальную тестовую БД")
 
 
 def context_data(db: Session, camera: Camera) -> dict:
@@ -102,8 +131,11 @@ def cameras(db: Session = Depends(get_db)):
 
 
 @router.post("/analyze", dependencies=[Depends(authorize_anpr_or_operator)])
-async def analyze(file: UploadFile = File(...), camera_id: int | None = Form(None),
+async def analyze(request: Request, file: UploadFile = File(...),
+                  camera_id: int | None = Form(None), test_photo_mode: bool = Form(False),
                   db: Session = Depends(get_db)):
+    if test_photo_mode:
+        _require_local_test_photo_mode(request, db)
     camera = get_camera(db, camera_id)
     data = await file.read(12 * 1024 * 1024 + 1)
     if len(data) > 12 * 1024 * 1024:
@@ -119,8 +151,6 @@ async def analyze(file: UploadFile = File(...), camera_id: int | None = Form(Non
 
     try:
         detected = process_image(image)
-    except OcrModelUnavailable as error:
-        raise HTTPException(503, str(error)) from error
     except FileNotFoundError as error:
         logger.exception("Локальные ANPR-веса не найдены")
         raise HTTPException(503, "Локальные веса ANPR/YOLO не найдены") from error
@@ -139,11 +169,13 @@ async def analyze(file: UploadFile = File(...), camera_id: int | None = Form(Non
         "ocr_candidates": [],
         "db": {},
         "detected_count": len(detected),
+        "recognition_mode": "TEST_PHOTO" if test_photo_mode else "LIVE",
     }
 
     if len(detected) != 1:
-        with _vote_lock:
-            _votes[camera.id].clear()
+        if not test_photo_mode:
+            with _vote_lock:
+                _votes[camera.id].clear()
         if len(detected) > 1:
             response["reason"] = "В кадре несколько номеров — требуется отдельная проверка"
             response["ocr_candidates"] = [
@@ -158,59 +190,83 @@ async def analyze(file: UploadFile = File(...), camera_id: int | None = Form(Non
 
     item = detected[0]
     plate = normalize_plate(item.get("plate_number") or "")
-    confidence = float(item.get("confidence") or 0)
-    yolo_confidence = float(item.get("yolo_confidence") or 0)
+    confidence = item.get("confidence")
+    yolo_confidence = item.get("yolo_confidence")
     ocr_status = item.get("ocr_status")
     response["result"] = {"plate_raw": item.get("plate_raw") or "", "plate_number": plate or None,
                           "confidence": confidence, "yolo_confidence": yolo_confidence,
                           "ocr_status": ocr_status or "UNVERIFIED", "bbox": item.get("bbox"),
                           "ocr_candidates": item.get("ocr_candidates", [])}
     response["ocr_candidates"] = item.get("ocr_candidates", [])
-    with _vote_lock:
-        if recognition_status == "VALID":
-            _votes[camera.id].append(item)
-        else:
-            _votes[camera.id].clear()
-        vote_count = len(_votes[camera.id])
+    if test_photo_mode:
+        vote_count = 0
+    else:
+        with _vote_lock:
+            if recognition_status == "VALID":
+                _votes[camera.id].append(item)
+            else:
+                _votes[camera.id].clear()
+            vote_count = len(_votes[camera.id])
     response["votes"] = vote_count
 
     # Don't infer an access decision from raw OCR or regional guesses.
     if recognition_status == "INVALID":
         response["reason"] = "OCR не подтвердил полный номер и регион"
         if ocr_status == "OCR_ERROR":
-            response["error"] = "EasyOCR inference завершился ошибкой на всех вариантах изображения"
-        with _vote_lock:
-            _votes[camera.id].clear()
+            response["error"] = "Plate Recognizer недоступен или вернул ошибку"
+            response["error_code"] = item.get("error_code")
+        if not test_photo_mode:
+            with _vote_lock:
+                _votes[camera.id].clear()
         return response
     if recognition_status == "LOW_CONFIDENCE":
         response["reason"] = "Недостаточная уверенность YOLO / OCR"
-        with _vote_lock:
-            _votes[camera.id].clear()
+        if not test_photo_mode:
+            with _vote_lock:
+                _votes[camera.id].clear()
         return response
 
     parsed = parse_plate(plate) if plate else None
     if not parsed or parsed["plate_number"] != plate:
         response["recognition_status"] = "INVALID"
         response["reason"] = "OCR не подтвердил полный номер и регион"
+        if not test_photo_mode:
+            with _vote_lock:
+                _votes[camera.id].clear()
+        return response
+
+    if test_photo_mode:
+        consensus = item
+    else:
         with _vote_lock:
-            _votes[camera.id].clear()
+            consensus = select_consensus(list(_votes[camera.id]))
+    if consensus is None:
+        response["reason"] = "Ожидание трёх последовательных одинаковых кадров"
         return response
 
     zone = camera.zone
     barrier = camera.barrier
-    active_session = db.scalar(select(ParkingSession).where(
-        ParkingSession.plate_number == plate,
-        ParkingSession.status == ParkingSessionStatusChoices.ACTIVE,
-    ))
-    known_event = db.scalar(select(VehicleEvent.id).where(
-        VehicleEvent.plate_number == plate,
-        VehicleEvent.processing_status == VehicleEventStatusChoices.RECOGNIZED,
-    ).limit(1))
-    entry_reservations = (
-        pending_entry_reservations(db, zone.id)
-        if camera.direction == DirectionChoices.ENTRY
-        else 0
-    )
+    try:
+        active_session = db.scalar(select(ParkingSession).where(
+            ParkingSession.plate_number == plate,
+            ParkingSession.status == ParkingSessionStatusChoices.ACTIVE,
+        ))
+        known_event = db.scalar(select(VehicleEvent.id).where(
+            VehicleEvent.plate_number == plate,
+            VehicleEvent.processing_status == VehicleEventStatusChoices.RECOGNIZED,
+        ).limit(1))
+        entry_reservations = (
+            pending_entry_reservations(db, zone.id)
+            if camera.direction == DirectionChoices.ENTRY
+            else 0
+        )
+    except SQLAlchemyError as error:
+        if not test_photo_mode:
+            with _vote_lock:
+                _votes[camera.id].clear()
+        logger.error("Database admission check failed (%s); refusing OPEN",
+                     type(error).__name__)
+        raise HTTPException(503, "Ошибка PostgreSQL при проверке допуска; OPEN запрещён") from None
     response["db"] = {"plate_in_events": known_event is not None,
                       "active_session": active_session is not None,
                       "zone_free": max(0, zone.capacity - zone.occupied_count - entry_reservations),
@@ -236,12 +292,6 @@ async def analyze(file: UploadFile = File(...), camera_id: int | None = Form(Non
             response.update(allowed=True, decision="allow_exit",
                             reason="БД проверена: активная сессия найдена, выезд разрешён")
 
-    with _vote_lock:
-        consensus = select_consensus(list(_votes[camera.id]))
-    if consensus is None:
-        response["reason"] = "Ожидание трёх последовательных одинаковых кадров"
-        return response
-
     now_mono = time.monotonic()
     prior = _last_open.get(camera.id)
     if prior and prior[0] == plate and now_mono - prior[1] < float(os.getenv("ANPR_COOLDOWN_SECONDS", "10")):
@@ -254,7 +304,14 @@ async def analyze(file: UploadFile = File(...), camera_id: int | None = Form(Non
         plate_raw=consensus.get("plate_raw"), plate_number=plate,
         confidence=consensus.get("confidence"), detected_at=datetime.now(timezone.utc),
     )
-    decision = recognize_server_result(event_data, db, consensus, virtual=True)
+    try:
+        decision = recognize_server_result(event_data, db, consensus, virtual=True)
+    except SQLAlchemyError as error:
+        if not test_photo_mode:
+            with _vote_lock:
+                _votes[camera.id].clear()
+        logger.error("Database decision failed (%s); refusing OPEN", type(error).__name__)
+        raise HTTPException(503, "Ошибка PostgreSQL при создании события; OPEN запрещён") from None
     response.update(allowed=decision.decision in {"allow_entry", "allow_exit"},
                     decision=decision.decision, reason=decision.reason,
                     event=decision.event.model_dump(mode="json"),
@@ -282,7 +339,7 @@ async def analyze(file: UploadFile = File(...), camera_id: int | None = Form(Non
             response["reason"] = "Виртуальный привод не подтвердил OPEN"
             response["virtual_barrier"] = "UNKNOWN"
     else:
-        response["virtual_barrier"] = "CLOSED"
+        response["virtual_barrier"] = "UNCHANGED"
     return response
 
 
@@ -290,9 +347,9 @@ class VirtualPassage(BaseModel):
     event_id: int
 
 
-@router.post("/passage", dependencies=[Depends(authorize_anpr_or_operator)])
+@router.post("/passage", dependencies=[Depends(authorize_operator_origin)])
 def virtual_passage(data: VirtualPassage, db: Session = Depends(get_db)):
-    """Simulate passage and clear-zone sensor reports for the virtual driver."""
+    """Confirm passage and update parking accounting; CLOSE belongs to controller."""
     event = db.get(VehicleEvent, data.event_id)
     if event is None:
         raise HTTPException(404, "Событие не найдено")
@@ -305,35 +362,10 @@ def virtual_passage(data: VirtualPassage, db: Session = Depends(get_db)):
         passage_source="virtual_sensor", passage_confirmed_at=at,
         passage_completed=True,
     ), db)
-    result = {"event": passage.event.model_dump(mode="json"),
-              "session": passage.session.model_dump(mode="json"),
-              "already_confirmed": passage.already_confirmed,
-              "virtual_barrier": "OPEN", "close_command": None}
-    if not close_workflow_enabled():
-        result["close_status"] = "disabled: apply reviewed workflow migration and enable AUTO_BARRIER_CLOSE_ENABLED"
-        return result
-    for sequence, (signal, observed_at) in enumerate((
-            ("PASSAGE_COMPLETED", at),
-            ("ZONE_CLEAR", datetime.now(timezone.utc))), start=1):
-        workflow_result = record_sensor_observation(barrier_id, BarrierSensorObservationIn(
-            event_id=event.id, signal=signal, asserted=True,
-            source=f"virtual-ui:{event.id}", sequence=sequence,
-            idempotency_key=f"sensor:{barrier_id}:virtual-ui:{event.id}:{sequence}",
-            observed_at=observed_at,
-        ), db)
-    if workflow_result.close_command_id:
-        close = db.get(BarrierCommand, workflow_result.close_command_id)
-        if close.status == BarrierCommandStatusChoices.PENDING:
-            virtual_driver.execute(close.command.value.upper(), close.idempotency_key)
-            close.status = BarrierCommandStatusChoices.SENT
-            db.commit()
-        acknowledged = ack_barrier(barrier_id, BarrierAckRequest(
-            idempotency_key=close.idempotency_key, result="acknowledged"), db)
-        result["close_command"] = {"id": close.id, "status": acknowledged.status.value}
-        result["virtual_barrier"] = (
-            "CLOSED" if acknowledged.status == BarrierCommandStatusChoices.ACKNOWLEDGED
-            else "UNKNOWN"
-        )
-    else:
-        result["close_status"] = workflow_result.state
-    return result
+    return {
+        "event": passage.event.model_dump(mode="json"),
+        "session": passage.session.model_dump(mode="json"),
+        "already_confirmed": passage.already_confirmed,
+        "passage_confirmed": True,
+        "controller_close": "automatic; not acknowledged by backend",
+    }

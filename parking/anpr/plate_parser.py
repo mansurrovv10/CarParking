@@ -75,7 +75,7 @@ def parse_plate(texts: str | list[str]) -> dict | None:
     Проверяет номер и определяет регион.
 
     Принимает:
-        str       - результат FastPlateOCR
+        str       - результат распознавания номера
         list[str] - фрагменты OCR
 
     Возвращает:

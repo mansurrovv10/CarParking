@@ -117,17 +117,17 @@ def main():
             trusted = (
                 result.get("ocr_status") == "FORMAT_VALID"
                 and plate is not None
-                and (result.get("confidence") or 0) >= 0.85
+                and (result.get("confidence") or 0) >= 0.90
                 and result.get("yolo_confidence", 0) >= 0.80
             )
 
             if not trusted:
                 diagnostics = [
                     {
-                        "variant": item.get("variant"),
-                        "raw_text": item.get("raw_text"),
-                        "confidence": item.get("confidence"),
-                        "error_type": item.get("error_type"),
+                        "plate_raw": item.get("plate_raw"),
+                        "plate_number": item.get("plate_number"),
+                        "score": item.get("score"),
+                        "format_valid": item.get("format_valid"),
                     }
                     for item in result.get("ocr_candidates", [])
                 ]

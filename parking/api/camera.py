@@ -40,7 +40,8 @@ def create_camera(data: CameraCreate, db: Session = Depends(get_db)):
     return camera
 
 
-@camera_router.get("/", response_model=List[CameraOut])
+@camera_router.get("/", response_model=List[CameraOut],
+                   dependencies=[Depends(authorize_operator_origin)])
 def list_cameras(zone_id: Optional[int] = None, direction: Optional[DirectionChoices] = None,
                  db: Session = Depends(get_db)):
     stmt = select(Camera).order_by(Camera.id)
@@ -51,7 +52,8 @@ def list_cameras(zone_id: Optional[int] = None, direction: Optional[DirectionCho
     return db.scalars(stmt).all()
 
 
-@camera_router.get("/{camera_id}", response_model=CameraOut)
+@camera_router.get("/{camera_id}", response_model=CameraOut,
+                   dependencies=[Depends(authorize_operator_origin)])
 def get_camera(camera_id: int, db: Session = Depends(get_db)):
     camera = db.get(Camera, camera_id)
     if not camera:

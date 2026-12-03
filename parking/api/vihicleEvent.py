@@ -9,12 +9,12 @@ from typing import List, Literal, Optional
 from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
-from sqlalchemy import distinct, func, or_, select, update
+from sqlalchemy import distinct, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from parking.api.barrierCommand import create_open_command
-from parking.api.auth import (authorize_anpr_or_operator,
+from parking.api.auth import (authorize_anpr_or_operator, authorize_operator_origin,
                               authorize_virtual_sensor)
 from parking.api.parkingSession import as_utc, calc_duration_seconds, session_with_duration
 from parking.api.parkingZone import zone_occupancy
@@ -23,7 +23,7 @@ from parking.anpr.plate_parser import parse_plate
 from parking.database.db import get_db
 from parking.database.models import (
     BarrierCommand, BarrierCommandStatusChoices, BarrierCommandTypeChoices,
-    BarrierWorkflow, Camera, DirectionChoices, ParkingSession,
+    Camera, DirectionChoices, ParkingSession,
     ParkingSessionStatusChoices, ParkingZone, VehicleEvent,
     VehicleEventStatusChoices
 )
@@ -38,7 +38,7 @@ load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 event_router = APIRouter(prefix="/events", tags=["Vehicle events"])
 passage_router = APIRouter(prefix="/passages", tags=["Passages"])
 
-CONFIDENCE_THRESHOLD = Decimal("0.80")
+CONFIDENCE_THRESHOLD = Decimal("0.90")
 OBSERVATION_DEDUP_SECONDS = 2
 
 
@@ -102,7 +102,6 @@ def pending_entry_reservations(db: Session, zone_id: int) -> int:
     in PENDING/SENT/ACKNOWLEDGED state reserve a place until passage or controller
     failure/timeout is persisted.
     """
-    from parking.api.barrierCommand import close_workflow_enabled
     stmt = (
         select(func.count(distinct(VehicleEvent.id)))
         .select_from(VehicleEvent)
@@ -116,17 +115,6 @@ def pending_entry_reservations(db: Session, zone_id: int) -> int:
             BarrierCommand.command == BarrierCommandTypeChoices.OPEN,
         )
     )
-    if close_workflow_enabled():
-        stmt = stmt.outerjoin(BarrierWorkflow, BarrierWorkflow.event_id == VehicleEvent.id).where(
-            BarrierCommand.command == BarrierCommandTypeChoices.OPEN,
-            or_(BarrierWorkflow.id.is_(None), BarrierWorkflow.state != "COMPLETED"),
-        )
-    else:
-        stmt = stmt.where(
-            BarrierCommand.command == BarrierCommandTypeChoices.OPEN,
-            # Failure/timeout is not proof the vehicle stayed outside or the
-            # barrier is closed. Keep the place reserved until reconciliation.
-        )
     return int(db.scalar(stmt) or 0)
 
 
@@ -268,17 +256,17 @@ def _process_vehicle_event(
     auto_barrier = virtual or os.getenv("ANPR_AUTO_BARRIER_ENABLED", "0") == "1"
     if trusted and auto_barrier:
         lock_plate(db, plate)
+        active_entry_session = None
         if direction == DirectionChoices.ENTRY:
-            active = find_active_session(db, plate, lock=True)
-            if active is not None:
-                prior_entry = active.entry_event or db.get(VehicleEvent, active.entry_event_id)
-                if prior_entry is not None:
-                    db.commit()
-                    return _duplicate_result(db, prior_entry)
+            # An already parked vehicle must receive a new denial decision.
+            # Returning its previous entry event here could also return the old
+            # acknowledged OPEN command and make a retry appear openable.
+            active_entry_session = find_active_session(db, plate, lock=True)
         pending_session = None
         if direction == DirectionChoices.ENTRY:
-            pending = _pending_open_event(
-                db, plate, zone.id, DirectionChoices.ENTRY
+            pending = (
+                None if active_entry_session is not None else
+                _pending_open_event(db, plate, zone.id, DirectionChoices.ENTRY)
             )
         else:
             pending_session = find_active_session(db, plate, lock=True)
@@ -296,7 +284,10 @@ def _process_vehicle_event(
         if pending is not None:
             db.commit()
             return _duplicate_result(db, pending)
-        recent = _recent_observation(db, camera.id, plate, data.detected_at)
+        recent = (
+            None if active_entry_session is not None else
+            _recent_observation(db, camera.id, plate, data.detected_at)
+        )
         if recent is not None:
             db.commit()
             return _duplicate_result(db, recent)
@@ -403,7 +394,8 @@ def _process_vehicle_event(
 # VEHICLE EVENTS LIST
 # ==================================================
 
-@event_router.get("/", response_model=List[VehicleEventJournalOut])
+@event_router.get("/", response_model=List[VehicleEventJournalOut],
+                  dependencies=[Depends(authorize_operator_origin)])
 def list_events(
     event_status: Optional[VehicleEventStatusChoices] = Query(None, alias="status"),
     camera_id: Optional[int] = None,
@@ -450,7 +442,8 @@ def list_events(
 # GET VEHICLE EVENT
 # ==================================================
 
-@event_router.get("/{event_id}", response_model=VehicleEventJournalOut)
+@event_router.get("/{event_id}", response_model=VehicleEventJournalOut,
+                  dependencies=[Depends(authorize_operator_origin)])
 def get_event(event_id: int, db: Session = Depends(get_db)):
     event = db.get(VehicleEvent, event_id)
 
@@ -685,35 +678,6 @@ def confirm_passage(data: PassageConfirm, db: Session = Depends(get_db)):
 
     event.passage_confirmed_at = data.passage_confirmed_at
     event.passage_source = data.passage_source
-
-    # Keep parking accounting and durable barrier progression in the same DB
-    # transaction. The flag is opt-in until the accompanying Alembic revision
-    # has been reviewed and applied to the target database.
-    from parking.api.barrierCommand import close_workflow_enabled
-    if close_workflow_enabled():
-        from parking.api.barrier_state_machine import (BarrierStateMachine, ControllerState,
-                                                       WorkflowState)
-        workflow = db.scalar(select(BarrierWorkflow).where(
-            BarrierWorkflow.event_id == event.id
-        ).with_for_update())
-        if workflow is None or workflow.barrier_id != barrier.id:
-            raise HTTPException(status.HTTP_409_CONFLICT,
-                                "Нет durable workflow для подтверждения проезда")
-        machine = BarrierStateMachine(
-            workflow=WorkflowState(workflow.state),
-            controller=ControllerState(workflow.controller_state),
-            passage_at=workflow.passage_confirmed_at,
-            zone_clear_at=workflow.zone_clear_at,
-            obstacle_at=workflow.obstacle_detected_at,
-        )
-        try:
-            machine.passage_completed(data.passage_confirmed_at)
-        except ValueError as error:
-            raise HTTPException(status.HTTP_409_CONFLICT, str(error)) from error
-        workflow.passage_confirmed_at = data.passage_confirmed_at
-        workflow.passage_source = data.passage_source
-        workflow.state = machine.workflow.value
-        workflow.controller_state = machine.controller.value
 
     db.execute(
         update(BarrierCommand)

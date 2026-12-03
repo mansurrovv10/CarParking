@@ -1,0 +1,71 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    env_file:
+      - ${DEMO_ENV_FILE:-./demo.env}
+    volumes:
+      - demo-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks:
+      - private
+
+  app:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - ${DEMO_ENV_FILE:-./demo.env}
+    environment:
+      ANPR_VIRTUAL_BARRIER_ENABLED: "1"
+    depends_on:
+      db:
+        condition: service_healthy
+    expose:
+      - "8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.create_connection(('127.0.0.1',8001),3); s.close()"]
+      interval: 10s
+      timeout: 4s
+      retries: 12
+    networks:
+      - private
+      - frontend
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      DEMO_DOMAIN: ${DEMO_DOMAIN:?Set DEMO_DOMAIN to the DNS name pointed at this EC2 instance}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      app:
+        condition: service_healthy
+    networks:
+      - frontend
+
+volumes:
+  demo-postgres:
+  caddy-data:
+  caddy-config:
+
+networks:
+  private:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+  frontend:
+    ipam:
+      config:
+        - subnet: 172.31.0.0/24

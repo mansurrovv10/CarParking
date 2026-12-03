@@ -1,5 +1,15 @@
+
+*.pycparking/anpr/weights/
 .idea/
 .venv/
-parking/.env
 __pycache__/
-*.pycparking/anpr/weights/
+*.pyc
+
+# Environment variables and secrets
+parking/.env
+deploy/demo.env
+*.pem
+*.key
+
+# Local OCR weights
+parking/anpr/weights/ocr/

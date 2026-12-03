@@ -1,11 +1,10 @@
-"""Add CLOSE and durable virtual barrier workflow state.
+"""Align legacy PostgreSQL ENUM names with the current ORM.
 
 Revision ID: 71bfa8d2c640
 Revises: 0c05495809a6
 
-Forward-only: PostgreSQL enum labels are not safely removable in place.
-The enum preflight intentionally aborts if the historical type is absent in
-the active schema. The actual database schema must be inspected before apply.
+This revision does not create barrier workflow tables or issue CLOSE commands.
+The physical controller owns automatic closing; the backend only issues OPEN.
 """
 from typing import Sequence, Union
 
@@ -19,120 +18,101 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
-def upgrade() -> None:
-    # The initial migration names this native enum barrier_command_type_choices.
-    # Do not guess/rename a differently named live type without a schema audit.
-    op.execute(sa.text("""
-        DO $$
-        BEGIN
-            IF NOT EXISTS (
-                SELECT 1 FROM pg_type t
-                JOIN pg_namespace n ON n.oid = t.typnamespace
-                WHERE t.typname = 'barrier_command_type_choices'
-                  AND n.nspname = current_schema()
-            ) THEN
-                RAISE EXCEPTION 'Expected enum barrier_command_type_choices in current_schema(); inspect actual schema before applying';
-            END IF;
-            IF NOT EXISTS (
-                SELECT 1 FROM pg_type t
-                JOIN pg_namespace n ON n.oid = t.typnamespace
-                WHERE t.typname = 'vehicle_event_status_choices'
-                  AND n.nspname = current_schema()
-            ) THEN
-                RAISE EXCEPTION 'Expected enum vehicle_event_status_choices in current_schema(); inspect actual schema before applying';
-            END IF;
-            IF NOT EXISTS (
-                SELECT 1 FROM pg_type t
-                JOIN pg_namespace n ON n.oid = t.typnamespace
-                WHERE t.typname = 'vehicle_event_status_choices'
-                  AND n.nspname = current_schema()
-            ) THEN
-                RAISE EXCEPTION 'Expected enum vehicle_event_status_choices in current_schema(); inspect actual schema before applying';
-            END IF;
-            IF NOT EXISTS (
-                SELECT 1 FROM pg_enum e
-                JOIN pg_type t ON t.oid = e.enumtypid
-                JOIN pg_namespace n ON n.oid = t.typnamespace
-                WHERE t.typname = 'barrier_command_type_choices'
-                  AND n.nspname = current_schema()
-                  AND e.enumlabel = 'OPEN'
-            ) THEN
-                RAISE EXCEPTION 'barrier_command_type_choices does not contain OPEN; migration aborted';
-            END IF;
-        END $$;
-    """))
-    op.execute("ALTER TYPE barrier_command_type_choices ADD VALUE IF NOT EXISTS 'CLOSE'")
+ENUM_MAPPINGS = (
+    ("vehicleeventstatuschoices", "vehicle_event_status_choices",
+     "vehicle_event", "processing_status",
+     {"PENDING", "RECOGNIZED", "NEEDS_REVIEW", "REJECTED"}),
+    ("parkingsessionstatuschoices", "parking_session_status_choices",
+     "parking_session", "status", {"ACTIVE", "CLOSED"}),
+    ("barriercommandstatuschoices", "barrier_command_status_choices",
+     "barrier_command", "status",
+     {"PENDING", "SENT", "ACKNOWLEDGED", "FAILED", "TIMEOUT"}),
+    ("barriercommandtypechoices", "barrier_command_type_choices",
+     "barrier_command", "command", {"OPEN", "CLOSE"}),
+)
 
-    op.create_table(
-        "barrier_workflow",
-        sa.Column("id", sa.Integer(), primary_key=True, autoincrement=True),
-        sa.Column("event_id", sa.Integer(), sa.ForeignKey("vehicle_event.id"), nullable=False, unique=True),
-        sa.Column("barrier_id", sa.Integer(), sa.ForeignKey("barrier.id"), nullable=False),
-        sa.Column("state", sa.String(length=32), nullable=False),
-        sa.Column("controller_state", sa.String(length=24), nullable=False),
-        sa.Column("passage_confirmed_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("passage_source", sa.String(length=80), nullable=True),
-        sa.Column("zone_clear_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("zone_clear_source", sa.String(length=80), nullable=True),
-        sa.Column("obstacle_detected_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("recovery_reason", sa.String(length=250), nullable=True),
-        sa.Column("close_attempt", sa.Integer(), nullable=False),
-        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
-        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
-        sa.CheckConstraint(
-            "state IN ('PENDING','OPENED','PASSAGE_CONFIRMED','COMPLETED','RECOVERY_REQUIRED')",
-            name="ck_barrier_workflow_state",
-        ),
-        sa.CheckConstraint(
-            "controller_state IN ('UNKNOWN','OPENING','OPEN','PASSAGE_CONFIRMED','CLOSING','CLOSED','BLOCKED')",
-            name="ck_barrier_workflow_controller_state",
-        ),
-        sa.CheckConstraint("close_attempt >= 0", name="ck_barrier_workflow_close_attempt"),
-    )
-    op.create_index("ix_barrier_workflow_state", "barrier_workflow", ["state"])
-    op.create_table(
-        "barrier_sensor_observation",
-        sa.Column("id", sa.Integer(), primary_key=True, autoincrement=True),
-        sa.Column("workflow_id", sa.Integer(), sa.ForeignKey("barrier_workflow.id"), nullable=False),
-        sa.Column("event_id", sa.Integer(), sa.ForeignKey("vehicle_event.id"), nullable=False),
-        sa.Column("barrier_id", sa.Integer(), sa.ForeignKey("barrier.id"), nullable=False),
-        sa.Column("signal", sa.String(length=32), nullable=False),
-        sa.Column("asserted", sa.Boolean(), nullable=False),
-        sa.Column("source", sa.String(length=80), nullable=False),
-        sa.Column("sequence", sa.Integer(), nullable=False),
-        sa.Column("idempotency_key", sa.String(length=120), nullable=False, unique=True),
-        sa.Column("observed_at", sa.DateTime(timezone=True), nullable=False),
-        sa.UniqueConstraint("barrier_id", "source", "sequence", name="uq_sensor_source_sequence"),
-        sa.CheckConstraint("signal IN ('PASSAGE_COMPLETED','ZONE_CLEAR','OBSTACLE')",
-                           name="ck_barrier_sensor_signal"),
-        sa.CheckConstraint("sequence >= 0", name="ck_barrier_sensor_sequence"),
-    )
-    op.create_index("ix_barrier_sensor_event_signal", "barrier_sensor_observation",
-                    ["event_id", "signal", "observed_at"])
-    # Existing OPEN work cannot be inferred as physically closed after deploy.
-    # Carry every historical event without an acknowledged CLOSE into recovery.
-    op.execute(sa.text("""
-        INSERT INTO barrier_workflow
-            (event_id, barrier_id, state, controller_state, passage_confirmed_at,
-             passage_source, recovery_reason)
-        SELECT DISTINCT ON (e.id)
-            e.id, bc.barrier_id, 'RECOVERY_REQUIRED', 'UNKNOWN',
-            e.passage_confirmed_at, e.passage_source,
-            'Pre-migration OPEN state requires controller reconciliation'
-        FROM vehicle_event e
-        JOIN barrier_command bc ON bc.event_id = e.id
-        WHERE bc.command = 'OPEN'
-          AND NOT EXISTS (
-              SELECT 1 FROM barrier_command cc
-              WHERE cc.event_id = e.id AND cc.command = 'CLOSE'
-                AND cc.status = 'ACKNOWLEDGED'
-          )
-        ORDER BY e.id, bc.id DESC
-    """))
+
+def _enum_exists(bind, schema: str, type_name: str) -> bool:
+    return bool(bind.execute(sa.text("""
+        SELECT EXISTS (
+            SELECT 1 FROM pg_type t
+            JOIN pg_namespace n ON n.oid = t.typnamespace
+            WHERE n.nspname = :schema AND t.typname = :type_name
+        )
+    """), {"schema": schema, "type_name": type_name}).scalar())
+
+
+def _reconcile_enum(bind, schema: str, old_name: str, new_name: str,
+                    table_name: str, column_name: str,
+                    expected_labels: set[str]) -> None:
+    old_exists = _enum_exists(bind, schema, old_name)
+    new_exists = _enum_exists(bind, schema, new_name)
+    if old_exists and new_exists:
+        raise RuntimeError(
+            f"Both ENUM types {old_name} and {new_name} exist; refusing ambiguous rename"
+        )
+    if not old_exists and not new_exists:
+        raise RuntimeError(f"Neither ENUM type {old_name} nor {new_name} exists")
+
+    actual_name = old_name if old_exists else new_name
+    bound_name = bind.execute(sa.text("""
+        SELECT udt_name FROM information_schema.columns
+        WHERE table_schema = :schema AND table_name = :table_name
+          AND column_name = :column_name
+    """), {"schema": schema, "table_name": table_name,
+          "column_name": column_name}).scalar()
+    if bound_name != actual_name:
+        raise RuntimeError(
+            f"{table_name}.{column_name} is bound to {bound_name}, expected {actual_name}"
+        )
+
+    labels = set(bind.execute(sa.text("""
+        SELECT e.enumlabel FROM pg_enum e
+        JOIN pg_type t ON t.oid = e.enumtypid
+        JOIN pg_namespace n ON n.oid = t.typnamespace
+        WHERE n.nspname = :schema AND t.typname = :type_name
+    """), {"schema": schema, "type_name": actual_name}).scalars())
+    if table_name == "barrier_command" and column_name == "command":
+        if labels not in ({"OPEN"}, {"OPEN", "CLOSE"}):
+            raise RuntimeError(f"Unexpected command ENUM labels: {sorted(labels)}")
+    elif labels != expected_labels:
+        raise RuntimeError(
+            f"Unexpected ENUM labels for {table_name}.{column_name}: {sorted(labels)}"
+        )
+
+    bindings = set(bind.execute(sa.text("""
+        SELECT table_name, column_name FROM information_schema.columns
+        WHERE table_schema = :schema AND udt_name = :type_name
+    """), {"schema": schema, "type_name": actual_name}).all())
+    if bindings != {(table_name, column_name)}:
+        raise RuntimeError(
+            f"ENUM {actual_name} has unexpected column bindings: {sorted(bindings)}"
+        )
+
+    if old_exists:
+        preparer = bind.dialect.identifier_preparer
+        qualified = f"{preparer.quote_schema(schema)}.{preparer.quote(old_name)}"
+        op.execute(sa.text(
+            f"ALTER TYPE {qualified} RENAME TO {preparer.quote(new_name)}"
+        ))
+
+
+def upgrade() -> None:
+    bind = op.get_bind()
+    schema = bind.execute(sa.text("SELECT current_schema()")).scalar()
+    if not schema:
+        raise RuntimeError("No current PostgreSQL schema; refusing ENUM reconciliation")
+
+    for mapping in ENUM_MAPPINGS:
+        _reconcile_enum(bind, schema, *mapping)
+
+    # Do not add a CLOSE label here. Historical databases may already have it;
+    # fresh databases need only OPEN because automatic CLOSE belongs to the
+    # controller. Keeping this migration transactional also avoids enum-label
+    # visibility hazards.
 
 
 def downgrade() -> None:
     raise RuntimeError(
-        "This revision is forward-only: CLOSE is a PostgreSQL enum label and "
-        "workflow rows may contain safety evidence. Restore from a reviewed backup instead."
+        "ENUM reconciliation is forward-only; do not remove labels or rename types back"
     )

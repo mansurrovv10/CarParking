@@ -24,7 +24,8 @@ def classify_recognition(
     result = detections[0]
     plate = normalize_plate(result.get("plate_number") or "")
     parsed = parse_plate(plate) if plate else None
-    ocr_threshold = ocr_threshold if ocr_threshold is not None else float(os.getenv("ANPR_OCR_THRESHOLD", "0.85"))
+    configured_ocr_threshold = max(0.90, float(os.getenv("ANPR_OCR_THRESHOLD", "0.90")))
+    ocr_threshold = max(configured_ocr_threshold, ocr_threshold or 0.0)
     yolo_threshold = yolo_threshold if yolo_threshold is not None else float(os.getenv("ANPR_YOLO_THRESHOLD", "0.80"))
     if (
         not parsed
@@ -133,7 +134,7 @@ def select_consensus(votes: list[dict], required_votes: int | None = None) -> di
         return None
 
     try:
-        if any(float(row[0].get("confidence")) < float(os.getenv("ANPR_OCR_THRESHOLD", "0.80"))
+        if any(float(row[0].get("confidence")) < max(0.90, float(os.getenv("ANPR_OCR_THRESHOLD", "0.90")))
                or float(row[0].get("yolo_confidence")) < float(os.getenv("ANPR_YOLO_THRESHOLD", "0.80"))
                for row in matches):
             return None
@@ -161,7 +162,7 @@ def select_consensus(votes: list[dict], required_votes: int | None = None) -> di
 
 
 def process_image(image: Image.Image) -> list[dict]:
-    # The single cached YOLO and EasyOCR models are shared safely by all cameras.
+    # Serialize shared YOLO inference and bounded Snapshot API calls.
     with _INFERENCE_LOCK:
         results = []
         for detection in detect_plates(image):

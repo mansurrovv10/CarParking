@@ -115,7 +115,7 @@ class VehicleEvent(Base):
     image_path: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     detected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     processing_status: Mapped[VehicleEventStatusChoices] = mapped_column(
-        # Match the type name created by the historical Alembic revision.
+        # The reconciliation revision renames the legacy PostgreSQL type to this name.
         Enum(VehicleEventStatusChoices, name="vehicle_event_status_choices"),
         default=VehicleEventStatusChoices.PENDING,
         nullable=False
@@ -182,7 +182,7 @@ class BarrierCommand(Base):
     session_id: Mapped[Optional[int]] = mapped_column(ForeignKey("parking_session.id"), nullable=True)
     event_id: Mapped[Optional[int]] = mapped_column(ForeignKey("vehicle_event.id"), nullable=True)
     command: Mapped[BarrierCommandTypeChoices] = mapped_column(Enum(BarrierCommandTypeChoices,
-                                                                    # Match the type name created by the historical Alembic revision.
+                                                                    # Legacy PostgreSQL type is renamed to this ORM name.
                                                                     name="barrier_command_type_choices"),
                                                                default=BarrierCommandTypeChoices.OPEN,
                                                                nullable=False)

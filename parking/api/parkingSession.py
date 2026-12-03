@@ -6,8 +6,12 @@ from sqlalchemy.orm import Session
 from parking.database.db import get_db
 from parking.database.models import ParkingSession, ParkingSessionStatusChoices
 from parking.database.schema import ParkingSessionWithDurationOut
+from parking.api.auth import authorize_operator_origin
 
-session_router = APIRouter(prefix="/sessions", tags=["Parking sessions"])
+session_router = APIRouter(
+    prefix="/sessions", tags=["Parking sessions"],
+    dependencies=[Depends(authorize_operator_origin)],
+)
 
 def as_utc(dt: datetime) -> datetime:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)

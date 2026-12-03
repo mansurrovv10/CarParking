@@ -29,12 +29,14 @@ def create_zone(data: ParkingZoneCreate, db: Session = Depends(get_db)):
     return zone
 
 
-@zone_router.get("/", response_model=List[ParkingZoneOut])
+@zone_router.get("/", response_model=List[ParkingZoneOut],
+                  dependencies=[Depends(authorize_operator_origin)])
 def list_zones(db: Session = Depends(get_db)):
     return db.scalars(select(ParkingZone).order_by(ParkingZone.id)).all()
 
 
-@zone_router.get("/{zone_id}", response_model=ParkingZoneOut)
+@zone_router.get("/{zone_id}", response_model=ParkingZoneOut,
+                 dependencies=[Depends(authorize_operator_origin)])
 def get_zone(zone_id: int, db: Session = Depends(get_db)):
     zone = db.get(ParkingZone, zone_id)
     if not zone:
@@ -42,7 +44,8 @@ def get_zone(zone_id: int, db: Session = Depends(get_db)):
     return zone
 
 
-@zone_router.get("/{zone_id}/occupancy", response_model=ZoneOccupancyOut)
+@zone_router.get("/{zone_id}/occupancy", response_model=ZoneOccupancyOut,
+                 dependencies=[Depends(authorize_operator_origin)])
 def get_zone_occupancy(zone_id: int, db: Session = Depends(get_db)):
     zone = db.get(ParkingZone, zone_id)
     if not zone:
