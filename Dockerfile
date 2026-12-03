@@ -19,4 +19,4 @@ COPY --chown=10001:10001 . .
 USER 10001:10001
 
 EXPOSE 8001
-CMD ["uvicorn", "main:parking_app", "--host", "0.0.0.0", "--port", "8001", "--proxy-headers", "--forwarded-allow-ips=172.31.0.0/24"]
+CMD ["uvicorn", "main:parking_app", "--host", "0.0.0.0", "--port", "8001", "--proxy-headers", "--forwarded-allow-ips=172.29.0.0/24"]
